@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "fusion-plan.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -493,6 +494,8 @@ struct ggml_threadpool {
 
     struct ggml_cgraph * cgraph;
     struct ggml_cplan  * cplan;
+    // 本轮计算期间借用调用方的只读融合计划，所有工作线程共享同一套节点边界。
+    const struct ggml_cpu_fusion_plan * fusion;
 
     // synchronization primitives
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
@@ -3105,42 +3108,60 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
-// Try to fuse the current node with subsequent nodes for better performance.
-// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
-static int ggml_cpu_try_fuse_ops(
-        const struct ggml_cgraph * cgraph,
-        const int node_n,
-        const struct ggml_compute_params * params,
-        const struct ggml_cplan * cplan) {
+// 手写内核仍可处理部分非紧密布局，也可单独构建作为性能基线。
+static void ggml_cpu_run_manual_rms_mul(const struct ggml_compute_params * params, struct ggml_tensor * const * nodes) {
+    ggml_compute_forward_rms_norm_mul_fused(params, nodes[0], nodes[1]);
+}
 
+static bool ggml_cpu_match_fusion(const struct ggml_cgraph * graph, int i, struct ggml_cpu_fusion_step * step) {
+#ifdef GGML_CPU_GENERATED_FUSION
+    // 先在构建时登记的内核中寻找最长匹配，成功后 step 已经持有可调用的函数地址。
+    if (ggml_cpu_match_generated(graph, i, step)) {
+        return true;
+    }
+#endif
+    const enum ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    if (graph->nodes[i]->op != GGML_OP_RMS_NORM || !ggml_can_fuse(graph, i, ops, 2)) {
+        return false;
+    }
+    const struct ggml_tensor * norm = graph->nodes[i];
+    const struct ggml_tensor * mul = graph->nodes[i + 1];
+    const struct ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (norm->src[0]->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+            w->ne[0] != norm->ne[0] || w->nb[0] != sizeof(float)) {
+        return false;
+    }
+    *step = (struct ggml_cpu_fusion_step) { i, i + 1, ggml_cpu_run_manual_rms_mul };
+    return true;
+}
+
+struct ggml_cpu_fusion_plan ggml_cpu_make_fusion_plan(const struct ggml_cgraph * graph, const struct ggml_cplan * cplan) {
+    struct ggml_cpu_fusion_plan plan = { 0 };
+    ggml_cpu_init();
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
-        return 0;
+        return plan;
     }
 
-    struct ggml_tensor * node = cgraph->nodes[node_n];
+    for (int i = 0; i + 1 < graph->n_nodes; ++i) {
+        struct ggml_cpu_fusion_step step;
+        if (!ggml_cpu_match_fusion(graph, i, &step)) {
+            continue;
+        }
 
-    if (node->op == GGML_OP_RMS_NORM) {
-        // RMS_NORM + MUL fusion
-        const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-        if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
-            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
-            const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
-                ? mul_node->src[1] : mul_node->src[0];
-            if (node->src[0]->type  == GGML_TYPE_F32 &&
-                mul_node->type      == GGML_TYPE_F32 &&
-                mul_w->type         == GGML_TYPE_F32 &&
-                mul_w->ne[0]        == node->ne[0]   &&
-                mul_w->nb[0]        == sizeof(float)) {
-
-                ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
-                return 1;
+        // 命中第一段才申请存储。每段至少覆盖两个节点，因此剩余节点数的一半就是条目数上限。
+        // 分配失败时返回空计划，执行阶段会照常逐节点计算。
+        if (!plan.steps) {
+            plan.steps = calloc((size_t) (graph->n_nodes - i) / 2, sizeof(*plan.steps));
+            if (!plan.steps) {
+                return plan;
             }
         }
+        plan.steps[plan.count++] = step;
+        i = step.last; // 长度由命中的内核描述确定，下一轮从覆盖范围之后继续。
     }
-
-    return 0;
+    return plan;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3171,6 +3192,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    // 游标属于当前线程。各线程独立顺序读取同一份计划，在同一节点进入内核，并按原有屏障同步。
+    const struct ggml_cpu_fusion_plan * fusion = tp->fusion;
+    int next_step = 0;
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3183,11 +3207,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
-        // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
-        // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        if (n_fused > 0) {
-            node_n += n_fused;
+        if (next_step < fusion->count && fusion->steps[next_step].first == node_n) {
+            const struct ggml_cpu_fusion_step * step = &fusion->steps[next_step++];
+            step->compute(&params, &cgraph->nodes[node_n]);
+            // 中止回调和屏障都以本段最后完成的节点为准。循环自增后，正好落在下个未执行的节点。
+            node_n = step->last;
         } else {
             ggml_compute_forward(&params, node);
         }
@@ -3434,8 +3458,16 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
-    ggml_cpu_init();
+    // 普通推理和直接使用 C 接口的调用方在这里汇合。此时 use_ref 已确定，且工作线程尚未启动本轮计算。
+    GGML_ASSERT(cplan);
+    struct ggml_cpu_fusion_plan fusion = ggml_cpu_make_fusion_plan(cgraph, cplan);
+    enum ggml_status status = ggml_cpu_compute_with_fusion_plan(cgraph, cplan, &fusion);
+    free(fusion.steps);
+    return status;
+}
 
+enum ggml_status ggml_cpu_compute_with_fusion_plan(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan,
+                                                   const struct ggml_cpu_fusion_plan * fusion) {
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
@@ -3461,6 +3493,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
+    // 此处在线程池启动本轮任务之前发布计划；OpenMP 与原生线程池都从这里取得相同的数据。
+    threadpool->fusion = fusion;
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
@@ -3503,6 +3537,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     enum ggml_status ret = threadpool->ec;
 
+    // 全体工作线程已通过计算结束屏障，线程池不再持有本轮计划，调用方可以复用或释放它。
+    threadpool->fusion = NULL;
     if (disposable_threadpool) {
         ggml_threadpool_free(threadpool);
     }

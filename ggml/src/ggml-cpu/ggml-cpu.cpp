@@ -1,12 +1,14 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "fusion-plan.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -125,6 +127,8 @@ static void ggml_backend_cpu_free(ggml_backend_t backend) {
 struct ggml_backend_plan_cpu {
     struct ggml_cplan cplan;
     struct ggml_cgraph cgraph;
+    // 显式创建的后端计划与这张图绑定；多次执行同一计划时共用第一次匹配得到的指令。
+    struct ggml_cpu_fusion_plan fusion;
 };
 
 static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
@@ -147,6 +151,7 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
     cpu_plan->cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cpu_plan->cplan.use_ref             = cpu_ctx->use_ref;
 
+    cpu_plan->fusion = ggml_cpu_make_fusion_plan(&cpu_plan->cgraph, &cpu_plan->cplan);
     return cpu_plan;
 }
 
@@ -154,6 +159,8 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
     delete[] cpu_plan->cplan.work_data;
+    // 融合指令由 C 侧规划函数分配，与此后端计划一起释放。
+    std::free(cpu_plan->fusion.steps);
     delete cpu_plan;
 
     GGML_UNUSED(backend);
@@ -162,7 +169,7 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
+    return ggml_cpu_compute_with_fusion_plan(&cpu_plan->cgraph, &cpu_plan->cplan, &cpu_plan->fusion);
 
     GGML_UNUSED(backend);
 }

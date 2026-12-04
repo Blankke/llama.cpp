@@ -4,10 +4,14 @@
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 #include "ggml.h"
+#include "../ggml/src/ggml-impl.h"
 #include "gguf-model-data.h"
 #include "gguf.h"
 #include "ggml-backend.h"
 #include "download.h"
+#include "json.h"
+
+#include <map>
 
 #include <array>
 #include <vector>
@@ -125,6 +129,59 @@ static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set
             label, n_new, n_nodes, n_skipped);
 }
 
+// 快照只记录事实；融合候选发现、语义表示和代码生成由离线编译器完成。
+static common_json export_fusion_graph(ggml_cgraph * graph, const char * stage) {
+    std::map<const ggml_tensor *, int> ids;
+    std::vector<const ggml_tensor *> tensors;
+    auto add = [&](const ggml_tensor * t) {
+        if (t && ids.emplace(t, (int) tensors.size()).second) {
+            tensors.push_back(t);
+        }
+    };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        add(graph->nodes[i]);
+    }
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        for (const auto * src : tensors[i]->src) {
+            add(src);
+        }
+        add(tensors[i]->view_src);
+    }
+    common_json result = {{"stage", stage}, {"nodes", common_json::array()}, {"tensors", common_json::array()}};
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        result["nodes"].push_back(ids.at(graph->nodes[i]));
+    }
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto * t = tensors[i];
+        common_json item = {
+            {"id", i}, {"name", t->name}, {"op", ggml_op_name(t->op)}, {"dtype", ggml_type_name(t->type)},
+            {"shape", common_json::array()}, {"strides", common_json::array()}, {"src", common_json::array()},
+            {"contiguous", ggml_is_contiguous(t)}, {"empty", ggml_is_empty(t)},
+            {"compute", (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0},
+            {"output", (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0},
+            {"view_src", t->view_src ? ids.at(t->view_src) : -1},
+            {"uses", i < (size_t) graph->n_nodes ? ggml_node_get_use_count(graph, (int) i) : 0},
+        };
+        for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+            item["shape"].push_back(t->ne[dim]);
+            item["strides"].push_back(t->nb[dim]);
+        }
+        for (const auto * src : t->src) {
+            item["src"].push_back(src ? ids.at(src) : -1);
+        }
+        if (t->op == GGML_OP_UNARY) {
+            item["unary"] = ggml_unary_op_name(ggml_get_unary_op(t));
+        }
+        if (t->op == GGML_OP_RMS_NORM) {
+            float eps;
+            memcpy(&eps, t->op_params, sizeof(eps));
+            item["eps"] = eps;
+        }
+        result["tensors"].push_back(item);
+    }
+    return result;
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     params.out_file = "tests.txt";
@@ -198,22 +255,29 @@ int main(int argc, char ** argv) {
     const uint32_t n_tokens = std::min(llama_n_ctx(ctx), llama_n_ubatch(ctx));
 
     std::set<test_object> tests;
+    common_json snapshots = {{"format", "ggml-fusion-graph"}, {"version", 1}, {"graphs", common_json::array()}};
+    auto collect = [&](ggml_cgraph * graph, const char * stage) {
+        if (params.export_fusion_graph) {
+            snapshots["graphs"].push_back(export_fusion_graph(graph, stage));
+            LOG_INF("%s: exported %d graph nodes\n", stage, graph->n_nodes);
+        } else {
+            extract_graph_ops(graph, stage, tests);
+        }
+    };
 
     auto * gf_pp = llama_graph_reserve(ctx, n_tokens, n_seqs, n_tokens);
     if (!gf_pp) {
         LOG_ERR("failed to reserve prompt processing graph\n");
         return 1;
     }
-    extract_graph_ops(gf_pp, "pp", tests);
+    collect(gf_pp, "pp");
 
     auto * gf_tg = llama_graph_reserve(ctx, n_seqs, n_seqs, n_seqs);
     if (!gf_tg) {
         LOG_ERR("failed to reserve token generation graph\n");
         return 1;
     }
-    extract_graph_ops(gf_tg, "tg", tests);
-
-    LOG_INF("%d unique ops total\n", (int) tests.size());
+    collect(gf_tg, "tg");
 
     std::ofstream f(params.out_file);
 
@@ -222,9 +286,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    for (const auto& test : tests) {
-        test.serialize(f);
+    if (params.export_fusion_graph) {
+        f << snapshots.dump(2) << '\n';
+    } else {
+        LOG_INF("%zu unique ops total\n", tests.size());
+        for (const auto & test : tests) {
+            test.serialize(f);
+        }
     }
-
-    return 0;
+    f.close();
+    return f.fail() ? 1 : 0;
 }

@@ -17,6 +17,9 @@ function(ggml_add_cpu_backend_features cpu_name arch)
     target_link_libraries(${cpu_name} PRIVATE ${GGML_CPU_FEATS_NAME})
 endfunction()
 
+option(GGML_CPU_GENERATED_FUSION "Build generated F32 CPU fusion kernels" ON)
+set(GGML_CPU_FUSION_IR "" CACHE FILEPATH "Fusion IR JSON produced by the offline fusion compiler")
+
 function(ggml_add_cpu_backend_variant_impl tag_name)
     if (tag_name)
         set(GGML_CPU_NAME ggml-cpu-${tag_name})
@@ -25,6 +28,26 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     endif()
 
     ggml_add_backend_library(${GGML_CPU_NAME})
+
+    if (GGML_CPU_GENERATED_FUSION AND GGML_CPU_FUSION_IR)
+        find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+        # 每个 CPU 变体在自己的构建目录生成源码，并使用该变体原有的编译选项。
+        set(fusion_dir "${CMAKE_CURRENT_SOURCE_DIR}/ggml-cpu/fusion")
+        set(fusion_output_dir "${CMAKE_CURRENT_BINARY_DIR}/${GGML_CPU_NAME}-generated")
+        set(fusion_output "${fusion_output_dir}/fusion-kernels.inc")
+        set(fusion_lowered "${fusion_output_dir}/fusion-loop-ir.json")
+        add_custom_command(OUTPUT "${fusion_output}"
+            BYPRODUCTS "${fusion_lowered}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${fusion_output_dir}"
+            COMMAND "${Python3_EXECUTABLE}" "${fusion_dir}/compiler/compile.py" emit
+                    --ir "${GGML_CPU_FUSION_IR}" --output "${fusion_output}" --lowered "${fusion_lowered}"
+            DEPENDS "${GGML_CPU_FUSION_IR}" "${fusion_dir}/compiler/compile.py"
+                    "${fusion_dir}/compiler/ir.py" "${fusion_dir}/compiler/lower.py" "${fusion_dir}/compiler/codegen.py"
+            VERBATIM)
+        target_sources(${GGML_CPU_NAME} PRIVATE "${fusion_output}" "${fusion_dir}/registry.c")
+        target_include_directories(${GGML_CPU_NAME} PRIVATE "${fusion_output_dir}")
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_CPU_GENERATED_FUSION)
+    endif()
 
     list (APPEND GGML_CPU_SOURCES
         ggml-cpu/ggml-cpu.c

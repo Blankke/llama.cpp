@@ -101,3 +101,14 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+## web server
+```
+./build/bin/llama-server \
+  -hf SoAIHQ/Qwen3.5-9B-GGUF:Q4_K_M \
+  -c 8192 \
+  -t 10 \
+  --host 127.0.0.1 \
+  --port 9931
+```
+and open http://localhost:9931
