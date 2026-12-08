@@ -8,7 +8,20 @@ import json
 OPS = {
     "ADD": (2, "GGML_OP_ADD", "GGML_UNARY_OP_COUNT"),
     "MUL": (2, "GGML_OP_MUL", "GGML_UNARY_OP_COUNT"),
+    "SUB": (2, "GGML_OP_SUB", "GGML_UNARY_OP_COUNT"),
+    "DIV": (2, "GGML_OP_DIV", "GGML_UNARY_OP_COUNT"),
+    "SQR": (1, "GGML_OP_SQR", "GGML_UNARY_OP_COUNT"),
+    "SQRT": (1, "GGML_OP_SQRT", "GGML_UNARY_OP_COUNT"),
+    "SCALE": (1, "GGML_OP_SCALE", "GGML_UNARY_OP_COUNT"),
     "SILU": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_SILU"),
+    "GELU": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_GELU"),
+    "GELU_ERF": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_GELU_ERF"),
+    "GELU_QUICK": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_GELU_QUICK"),
+    "RELU": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_RELU"),
+    "TANH": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_TANH"),
+    "SIGMOID": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_SIGMOID"),
+    "NEG": (1, "GGML_OP_UNARY", "GGML_UNARY_OP_NEG"),
+    "NORM": (1, "GGML_OP_NORM", "GGML_UNARY_OP_COUNT"),
     "RMS_NORM": (1, "GGML_OP_RMS_NORM", "GGML_UNARY_OP_COUNT"),
 }
 
@@ -73,12 +86,21 @@ class Fusion:
 
     @classmethod
     def from_dict(cls, value):
-        inputs = tuple(Input(**{**x, "binding": Binding(**x["binding"])}) for x in value["inputs"])
-        nodes = tuple(Node(**{**n, "args": tuple(n["args"]),
-                              "parameters": {key: Parameter(**param) for key, param in n["parameters"].items()}})
-                      for n in value["nodes"])
-        domain = Domain(**{**value["domain"], "row_axes": tuple(value["domain"]["row_axes"])})
-        ir = cls(inputs, nodes, Output(**value["output"]), domain)
+        inputs = []
+        for item in value["inputs"]:
+            fields = dict(item)
+            binding = Binding(**fields.pop("binding"))
+            inputs.append(Input(binding=binding, **fields))
+        nodes = []
+        for item in value["nodes"]:
+            fields = dict(item)
+            args = tuple(fields.pop("args"))
+            parameters = {key: Parameter(**param) for key, param in fields.pop("parameters").items()}
+            nodes.append(Node(args=args, parameters=parameters, **fields))
+        domain_fields = dict(value["domain"])
+        row_axes = tuple(domain_fields.pop("row_axes"))
+        domain = Domain(row_axes=row_axes, **domain_fields)
+        ir = cls(tuple(inputs), tuple(nodes), Output(**value["output"]), domain)
         validate(ir)
         return ir
 
@@ -94,8 +116,8 @@ def validate(ir: Fusion):
     for x in ir.inputs:
         if not isinstance(x.id, str) or x.id in defined:
             raise ValueError("输入值编号必须唯一")
-        if x.dtype != "f32" or x.layout != "contiguous" or x.index_map not in ("identity", "row"):
-            raise ValueError("当前后端只支持连续 F32 的 identity/row 索引映射")
+        if x.dtype != "f32" or x.layout != "contiguous" or x.index_map not in ("identity", "row", "broadcast"):
+            raise ValueError("当前后端只支持连续 F32 的 identity/row/broadcast 索引映射")
         if type(x.binding.node) is not int or not 0 <= x.binding.node < len(ir.nodes):
             raise ValueError("输入绑定节点越界")
         if type(x.binding.src) is not int or not 0 <= x.binding.src < 2:
@@ -108,14 +130,18 @@ def validate(ir: Fusion):
             raise ValueError("不支持的算子或数据类型")
         if len(node.args) != OPS[node.op][0] or any(arg not in defined for arg in node.args):
             raise ValueError("算子元数错误或存在未定义、前向、循环依赖")
-        if node.op == "RMS_NORM":
+        if node.op in ("RMS_NORM", "NORM"):
             source = external.get(node.args[0])
             if source is None or source.index_map != "identity":
                 raise ValueError("当前行归约要求 identity 映射的外部输入")
             epsilon = node.parameters.get("epsilon")
-            if (node.parameters != {"epsilon": Parameter(i)} or type(epsilon.node) is not int
+            if (epsilon is None or node.parameters != {"epsilon": Parameter(i)} or type(epsilon.node) is not int
                     or type(epsilon.offset) is not int):
-                raise ValueError("RMSNorm epsilon 必须绑定本节点 op_params 中的 F32 参数")
+                raise ValueError("归一化 epsilon 必须绑定本节点 op_params 中的 F32 参数")
+        elif node.op == "SCALE":
+            if (node.parameters != {"scale": Parameter(i), "bias": Parameter(i, 4)} or
+                    any(type(p.node) is not int or type(p.offset) is not int for p in node.parameters.values())):
+                raise ValueError("SCALE 参数必须绑定本节点的 scale/bias")
         elif node.parameters:
             raise ValueError("当前逐元素算子不接受额外参数")
         defined.add(node.id)

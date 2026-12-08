@@ -43,6 +43,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                     --ir "${GGML_CPU_FUSION_IR}" --output "${fusion_output}" --lowered "${fusion_lowered}"
             DEPENDS "${GGML_CPU_FUSION_IR}" "${fusion_dir}/compiler/compile.py"
                     "${fusion_dir}/compiler/ir.py" "${fusion_dir}/compiler/lower.py" "${fusion_dir}/compiler/codegen.py"
+                    "${fusion_dir}/compiler/analysis.py"
             VERBATIM)
         target_sources(${GGML_CPU_NAME} PRIVATE "${fusion_output}" "${fusion_dir}/registry.c")
         target_include_directories(${GGML_CPU_NAME} PRIVATE "${fusion_output_dir}")

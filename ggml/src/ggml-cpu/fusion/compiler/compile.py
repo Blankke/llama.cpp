@@ -44,7 +44,8 @@ def main():
             code, lowered = emit(document)
             Path(args.output).write_text(code, encoding="utf-8")
             write_json(args.lowered, lowered)
-            print(f"[3/3] 已生成 {len(lowered['kernels'])} 个内核", flush=True)
+            calls = sum("native_call" in item for item in lowered["kernels"])
+            print(f"[3/3] 已生成 {len(lowered['kernels']) - calls} 个融合内核及 {calls} 个原生调用适配器", flush=True)
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.exit(1, f"融合编译失败：{error}\n")
 

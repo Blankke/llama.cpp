@@ -2,7 +2,7 @@
 
 from dataclasses import asdict, dataclass
 
-from ir import Fusion, validate
+from ir import Fusion, OPS, validate
 
 
 @dataclass(frozen=True)
@@ -10,6 +10,7 @@ class Scalar:
     id: str
     op: str
     args: tuple[str, ...]
+    parameters: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,8 @@ class LoopIR:
 
 
 def lower_elementwise(node, state, occupied):
-    state.body.append(Scalar(node.id, node.op.lower(), node.args))
+    parameters = tuple((node.parameters[k].node, node.parameters[k].offset) for k in ("scale", "bias")) if node.op == "SCALE" else ()
+    state.body.append(Scalar(node.id, node.op.lower(), node.args, parameters))
 
 
 def lower_rms(node, state, occupied):
@@ -49,8 +51,18 @@ def lower_rms(node, state, occupied):
     state.body.append(Scalar(node.id, "mul", (node.args[0], scale)))
 
 
-LOWERING_RULES = {"ADD": lower_elementwise, "MUL": lower_elementwise,
-                  "SILU": lower_elementwise, "RMS_NORM": lower_rms}
+def lower_norm(node, state, occupied):
+    scale = f"norm_{node.binding}"
+    while scale in occupied:
+        scale += "_"
+    occupied.add(scale)
+    epsilon = node.parameters["epsilon"]
+    state.reductions.append(Reduction(scale, node.args[0], epsilon.node, epsilon.offset, op="norm_scale"))
+    state.body.append(Scalar(node.id, "normalize", (node.args[0], scale)))
+
+
+LOWERING_RULES = {op: lower_elementwise for op in OPS}
+LOWERING_RULES.update(RMS_NORM=lower_rms, NORM=lower_norm)
 
 
 def optimize(loop):
@@ -60,12 +72,12 @@ def optimize(loop):
     body = []
     for scalar in loop.body:
         args = tuple(aliases.get(arg, arg) for arg in scalar.args)
-        key = (scalar.op, args)
+        key = (scalar.op, args, scalar.parameters)
         if key in expressions:
             aliases[scalar.id] = expressions[key]
         else:
             expressions[key] = scalar.id
-            body.append(Scalar(scalar.id, scalar.op, args))
+            body.append(Scalar(scalar.id, scalar.op, args, scalar.parameters))
     output = aliases.get(loop.output, loop.output)
     live = {output}
     kept = []

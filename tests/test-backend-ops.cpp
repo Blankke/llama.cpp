@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "test-numeric.h"
 
 #include <algorithm>
 #include <atomic>
@@ -320,22 +321,6 @@ static std::vector<float> tensor_to_float(const ggml_tensor * t) {
     }
 
     return tv;
-}
-
-// normalized mean squared error = mse(a, b) / mse(a, 0)
-static double nmse(const float * a, const float * b, size_t n) {
-    double mse_a_b = 0.0;
-    double mse_a_0 = 0.0;
-
-    for (size_t i = 0; i < n; i++) {
-        float a_i = a[i];
-        float b_i = b[i];
-
-        mse_a_b += (a_i - b_i) * (a_i - b_i);
-        mse_a_0 += a_i * a_i;
-    }
-
-    return mse_a_b / mse_a_0;
 }
 
 // difference between 2 sets (Jaccard distance, 0 - no difference, 1 - no overlap)
@@ -1264,7 +1249,7 @@ struct test_case {
     }
 
     virtual double max_nmse_err() {
-        return 1e-7;
+        return test_default_nmse_err;
     }
 
     virtual double max_nmse_err(ggml_backend_t backend) {

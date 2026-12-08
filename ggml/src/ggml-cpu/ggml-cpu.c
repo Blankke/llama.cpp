@@ -1786,7 +1786,7 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
-static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
+void ggml_cpu_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
@@ -3116,24 +3116,26 @@ static void ggml_cpu_run_manual_rms_mul(const struct ggml_compute_params * param
 }
 
 static bool ggml_cpu_match_fusion(const struct ggml_cgraph * graph, int i, struct ggml_cpu_fusion_step * step) {
+    bool compiled = false;
 #ifdef GGML_CPU_GENERATED_FUSION
     // 先在构建时登记的内核中寻找最长匹配，成功后 step 已经持有可调用的函数地址。
-    if (ggml_cpu_match_generated(graph, i, step)) {
+    compiled = ggml_cpu_match_compiled(graph, i, step);
+    if (compiled && step->kind == GGML_CPU_FUSION_GENERATED) {
         return true;
     }
 #endif
     const enum ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-    if (graph->nodes[i]->op != GGML_OP_RMS_NORM || !ggml_can_fuse(graph, i, ops, 2)) {
-        return false;
+    if (i + 1 >= graph->n_nodes || graph->nodes[i]->op != GGML_OP_RMS_NORM || !ggml_can_fuse(graph, i, ops, 2)) {
+        return compiled;
     }
     const struct ggml_tensor * norm = graph->nodes[i];
     const struct ggml_tensor * mul = graph->nodes[i + 1];
     const struct ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     if (norm->src[0]->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
             w->ne[0] != norm->ne[0] || w->nb[0] != sizeof(float)) {
-        return false;
+        return compiled;
     }
-    *step = (struct ggml_cpu_fusion_step) { i, i + 1, ggml_cpu_run_manual_rms_mul };
+    *step = (struct ggml_cpu_fusion_step) { i, i + 1, ggml_cpu_run_manual_rms_mul, GGML_CPU_FUSION_MANUAL };
     return true;
 }
 
@@ -3144,16 +3146,16 @@ struct ggml_cpu_fusion_plan ggml_cpu_make_fusion_plan(const struct ggml_cgraph *
         return plan;
     }
 
-    for (int i = 0; i + 1 < graph->n_nodes; ++i) {
+    for (int i = 0; i < graph->n_nodes; ++i) {
         struct ggml_cpu_fusion_step step;
         if (!ggml_cpu_match_fusion(graph, i, &step)) {
             continue;
         }
 
-        // 命中第一段才申请存储。每段至少覆盖两个节点，因此剩余节点数的一半就是条目数上限。
+        // A compiled call can cover one node. Reserve one entry per remaining node.
         // 分配失败时返回空计划，执行阶段会照常逐节点计算。
         if (!plan.steps) {
-            plan.steps = calloc((size_t) (graph->n_nodes - i) / 2, sizeof(*plan.steps));
+            plan.steps = calloc((size_t) (graph->n_nodes - i), sizeof(*plan.steps));
             if (!plan.steps) {
                 return plan;
             }
@@ -3213,7 +3215,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             // 中止回调和屏障都以本段最后完成的节点为准。循环自增后，正好落在下个未执行的节点。
             node_n = step->last;
         } else {
-            ggml_compute_forward(&params, node);
+            ggml_cpu_compute_forward(&params, node);
         }
 
         if (state->ith == 0 && cplan->abort_callback &&

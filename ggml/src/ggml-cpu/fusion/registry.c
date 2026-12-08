@@ -10,6 +10,7 @@ enum fusion_index_map {
     FUSION_INDEX_IDENTITY,
     // 输入只有一个行向量，各输出行共享该向量，生成内核只按 col 访问。
     FUSION_INDEX_ROW,
+    FUSION_INDEX_BROADCAST,
 };
 
 // 一个外部输入的运行时绑定。node 是融合段内的相对下标，src 是该节点的输入槽位。
@@ -38,6 +39,25 @@ struct kernel_spec {
     const struct fusion_input_spec * inputs;
     ggml_cpu_fusion_kernel compute;
 };
+
+struct native_spec {
+    enum ggml_op op;
+    enum ggml_unary_op unary;
+    ggml_cpu_fusion_kernel compute;
+};
+
+// Match the native GELU path, including its optional FP16 lookup table.
+static float fusion_gelu_f32(float x) {
+    float y;
+    ggml_vec_gelu_f32(1, &y, &x);
+    return y;
+}
+
+static float fusion_gelu_quick_f32(float x) {
+    float y;
+    ggml_vec_gelu_quick_f32(1, &y, &x);
+    return y;
+}
 
 // 生成文件提供内核函数、输入和节点描述数组，以及 registered 注册表。
 // 描述符下标、节点数、输入数和参数绑定已经由编译器校验；这里检查的是本次运行的真实张量。
@@ -87,8 +107,16 @@ static bool matches_ir(const struct kernel_spec * spec, const struct ggml_cgraph
             if (!ggml_are_same_shape(input, dst)) {
                 return false;
             }
-        } else if (!ggml_is_vector(input) || input->ne[0] != dst->ne[0]) {
-            return false;
+        } else {
+            if (input->ne[0] != dst->ne[0] ||
+                    (binding->index_map == FUSION_INDEX_ROW && !ggml_is_vector(input))) {
+                return false;
+            }
+            for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+                if (dst->ne[dim] % input->ne[dim] != 0) {
+                    return false;
+                }
+            }
         }
         // 外部输入必须在进入融合段前就可用。若它其实是段内节点，跳过原节点后就可能读到未计算的数据。
         // 段内数据流应由 args 的非负引用表达，并由生成内核的局部值传递。
@@ -136,7 +164,7 @@ static bool matches_ir(const struct kernel_spec * spec, const struct ggml_cgraph
     return true;
 }
 
-bool ggml_cpu_match_generated(const struct ggml_cgraph * graph, int first, struct ggml_cpu_fusion_step * step) {
+bool ggml_cpu_match_compiled(const struct ggml_cgraph * graph, int first, struct ggml_cpu_fusion_step * step) {
     int longest = 0;
     for (size_t k = 0; k < sizeof(registered)/sizeof(registered[0]); ++k) {
         const struct kernel_spec * spec = &registered[k];
@@ -148,10 +176,24 @@ bool ggml_cpu_match_generated(const struct ggml_cgraph * graph, int first, struc
         if (matches_ir(spec, graph, first)) {
             // 保存包含两端的绝对节点范围及函数指针。更长的合法匹配可以覆盖当前选择；同长度保留先命中的记录。
             // 长度只是当前选择策略，尚不代表该内核经过性能收益评估。
-            *step = (struct ggml_cpu_fusion_step) { first, first + spec->count - 1, spec->compute };
+            *step = (struct ggml_cpu_fusion_step) { first, first + spec->count - 1, spec->compute, GGML_CPU_FUSION_GENERATED };
             longest = spec->count;
         }
     }
     // 返回 false 时不应读取 step；上层会尝试人工融合或逐节点执行。
-    return longest > 0;
+    if (longest > 0) {
+        return true;
+    }
+    const struct ggml_tensor * node = graph->nodes[first];
+    if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(node)) {
+        return false;
+    }
+    for (size_t k = 0; k < sizeof(registered_native)/sizeof(registered_native[0]); ++k) {
+        const struct native_spec * spec = &registered_native[k];
+        if (node->op == spec->op && (node->op != GGML_OP_UNARY || ggml_get_unary_op(node) == spec->unary)) {
+            *step = (struct ggml_cpu_fusion_step) { first, first, spec->compute, GGML_CPU_FUSION_NATIVE_CALL };
+            return true;
+        }
+    }
+    return false;
 }
